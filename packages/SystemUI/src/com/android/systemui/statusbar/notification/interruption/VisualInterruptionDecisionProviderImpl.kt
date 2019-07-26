@@ -15,6 +15,7 @@
  */
 package com.android.systemui.statusbar.notification.interruption
 
+import android.content.Context
 import android.content.pm.PackageManager
 import android.hardware.display.AmbientDisplayConfiguration
 import android.os.Handler
@@ -51,6 +52,7 @@ class VisualInterruptionDecisionProviderImpl
 @Inject
 constructor(
     private val ambientDisplayConfiguration: AmbientDisplayConfiguration,
+    private val context: Context,
     private val batteryController: BatteryController,
     deviceProvisionedController: DeviceProvisionedController,
     private val eventLog: EventLog,
@@ -161,6 +163,7 @@ constructor(
         addCondition(PulseDisabledSuppressor(ambientDisplayConfiguration, userTracker))
         addCondition(PulseBatterySaverSuppressor(batteryController))
         addFilter(PeekPackageSnoozedSuppressor(headsUpManager))
+        addFilter(PeekLessBoringSuppressor(context, systemSettings, mainHandler, userTracker))
         addFilter(PeekAlreadyBubbledSuppressor(statusBarStateController, bubbles))
         addFilter(PeekDndSuppressor())
         addFilter(PeekNotImportantSuppressor())

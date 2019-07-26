@@ -19,20 +19,27 @@ package com.android.systemui.statusbar.notification.interruption
 import android.Manifest.permission.RECEIVE_EMERGENCY_BROADCAST
 import android.app.Notification
 import android.app.Notification.BubbleMetadata
+import android.app.Notification.CATEGORY_ALARM
+import android.app.Notification.CATEGORY_CALL
 import android.app.Notification.CATEGORY_EVENT
+import android.app.Notification.CATEGORY_NAVIGATION
 import android.app.Notification.CATEGORY_REMINDER
 import android.app.Notification.VISIBILITY_PRIVATE
 import android.app.NotificationManager.IMPORTANCE_DEFAULT
 import android.app.NotificationManager.IMPORTANCE_HIGH
+import android.content.Context
 import android.content.pm.PackageManager
 import android.content.pm.PackageManager.PERMISSION_GRANTED
 import android.database.ContentObserver
 import android.hardware.display.AmbientDisplayConfiguration
 import android.os.Handler
 import android.os.PowerManager
+import android.os.UserHandle
 import android.provider.Settings
 import android.provider.Settings.Global.HEADS_UP_NOTIFICATIONS_ENABLED
 import android.provider.Settings.Global.HEADS_UP_OFF
+import android.provider.Telephony.Sms
+import android.telecom.TelecomManager
 import com.android.internal.logging.UiEvent
 import com.android.internal.logging.UiEventLogger
 import com.android.systemui.dagger.qualifiers.Main
@@ -363,5 +370,66 @@ class AvalancheSuppressor(
     private fun isCooldownEnabled(): Boolean {
         return systemSettings.getInt(Settings.System.NOTIFICATION_COOLDOWN_ENABLED, /* def */ 1) ==
             1
+    }
+}
+
+class PeekLessBoringSuppressor(
+    private val context: Context,
+    private val systemSettings: SystemSettings,
+    @Main private val mainHandler: Handler,
+    private val userTracker: UserTracker,
+) : VisualInterruptionFilter(types = setOf(PEEK), reason = "boring heads up") {
+    private val telecomManager: TelecomManager? =
+        context.getSystemService(TelecomManager::class.java)
+    private var isEnabled = false
+
+    private val allowedCategories = setOf(
+        CATEGORY_CALL,
+        CATEGORY_ALARM,
+        CATEGORY_REMINDER,
+        CATEGORY_NAVIGATION,
+    )
+
+    private val userTrackerCallback = object : UserTracker.Callback {
+        override fun onUserChanged(newUser: Int, userContext: Context) {
+            updateSetting(newUser)
+        }
+    }
+
+    private fun updateSetting(userId: Int = userTracker.userId) {
+        isEnabled =
+            systemSettings.getIntForUser(
+                Settings.System.LESS_BORING_HEADS_UP,
+                0,
+                userId,
+            ) == 1
+    }
+
+    override fun start() {
+        val observer = object : ContentObserver(mainHandler) {
+            override fun onChange(selfChange: Boolean) {
+                updateSetting()
+            }
+        }
+        systemSettings.registerContentObserverForUserSync(
+            Settings.System.LESS_BORING_HEADS_UP,
+            /* notifyForDescendants = */ false,
+            observer,
+            UserHandle.USER_ALL,
+        )
+        userTracker.addCallback(userTrackerCallback) { mainHandler.post(it) }
+        updateSetting()
+    }
+
+    override fun shouldSuppress(entry: NotificationEntry): Boolean {
+        if (!isEnabled) return false
+        val packageName = entry.sbn.packageName
+        val category = entry.sbn.notification.category
+        val isCategoryAllowed = category != null && allowedCategories.contains(category)
+        val isLessBoring = isCategoryAllowed
+            || entry.channel?.isImportantConversation == true
+            || (telecomManager != null && packageName == telecomManager.defaultDialerPackage)
+            || packageName == Sms.getDefaultSmsPackage(context)
+        return !isLessBoring
     }
 }
