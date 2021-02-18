@@ -48,6 +48,7 @@ import android.provider.MediaStore.MediaColumns;
 import android.provider.Settings;
 import android.provider.Settings.System;
 import android.telephony.SubscriptionManager;
+import android.text.TextUtils;
 import android.util.Log;
 
 import com.android.internal.database.SortCursor;
@@ -1293,15 +1294,28 @@ public class RingtoneManager {
             // Skip if we've already defined it at least once, so we don't
             // overwrite the user changing to null
             final String setting = getDefaultRingtoneSetting(type);
-            if (Settings.System.getInt(context.getContentResolver(), setting, 0) != 0) {
+            final boolean isSet = Settings.System.getInt(context.getContentResolver(), setting, 0) != 0;
+            final boolean isSim2Set = type != TYPE_RINGTONE
+                    || Settings.System.getInt(context.getContentResolver(), "ringtone2_set", 0) != 0;
+            if (isSet && isSim2Set) {
                 continue;
             }
 
             // Try finding the scanned ringtone
             Uri ringtoneUri = computeDefaultRingtoneUri(context, type);
             if (ringtoneUri != null) {
-                RingtoneManager.setActualDefaultRingtoneUri(context, type, ringtoneUri);
-                Settings.System.putInt(context.getContentResolver(), setting, 1);
+                if (!isSet) {
+                    RingtoneManager.setActualDefaultRingtoneUri(context, type, ringtoneUri);
+                    Settings.System.putInt(context.getContentResolver(), setting, 1);
+                }
+                if (!isSim2Set) {
+                    if (TextUtils.isEmpty(Settings.System.getString(
+                            context.getContentResolver(), Settings.System.RINGTONE2))) {
+                        RingtoneManager.setActualDefaultRingtoneUriBySlot(
+                                context, TYPE_RINGTONE, ringtoneUri, 1);
+                    }
+                    Settings.System.putInt(context.getContentResolver(), "ringtone2_set", 1);
+                }
             }
         }
     }
