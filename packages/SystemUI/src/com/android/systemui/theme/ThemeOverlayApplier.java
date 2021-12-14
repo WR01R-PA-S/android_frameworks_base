@@ -205,9 +205,21 @@ public class ThemeOverlayApplier implements Dumpable {
             Set<UserHandle> managedProfiles,
             Runnable onComplete
     ) {
+        applyCurrentUserOverlays(categoryToPackage, pendingCreation, currentUser,
+                managedProfiles, onComplete,
+                pendingCreation != null && pendingCreation.length == 2);
+    }
+
+    public void applyCurrentUserOverlays(
+            Map<String, OverlayIdentifier> categoryToPackage,
+            FabricatedOverlay[] pendingCreation,
+            int currentUser,
+            Set<UserHandle> managedProfiles,
+            Runnable onComplete,
+            boolean isBlackMode
+    ) {
 
         mBgExecutor.execute(() -> {
-            boolean isBlackMode = false;
 
             // Disable all overlays that have not been specified in the user setting.
             final Set<String> overlayCategoriesToDisable = new HashSet<>(THEME_CATEGORIES);
@@ -231,10 +243,13 @@ public class ThemeOverlayApplier implements Dumpable {
             OverlayManagerTransaction.Builder transaction = getTransactionBuilder();
             HashSet<OverlayIdentifier> identifiersPending = new HashSet<>();
             if (pendingCreation != null) {
-                isBlackMode = pendingCreation.length == 2;
                 for (FabricatedOverlay overlay : pendingCreation) {
-                    identifiersPending.add(overlay.getIdentifier());
-                    transaction.registerFabricatedOverlay(overlay);
+                    try {
+                        identifiersPending.add(overlay.getIdentifier());
+                        transaction.registerFabricatedOverlay(overlay);
+                    } catch (NullPointerException e) {
+                        Log.e(TAG, "NPE for overlay.getIdentifier()", e);
+                    }
                 }
             }
 
@@ -254,21 +269,20 @@ public class ThemeOverlayApplier implements Dumpable {
 
             try {
                 mOverlayManager.commit(transaction.build());
-                if (onComplete != null) {
-                    Log.d(TAG, "Executing onComplete runnable");
-                    mMainExecutor.execute(onComplete);
-                }
             } catch (SecurityException | IllegalStateException e) {
                 Log.e(TAG, "setEnabled failed", e);
             }
 
-            checkDarkUserOverlays(currentUser, onComplete, isBlackMode);
+            checkDarkUserOverlays(currentUser, isBlackMode);
+            if (onComplete != null) {
+                Log.d(TAG, "Executing onComplete runnable");
+                mMainExecutor.execute(onComplete);
+            }
         });
     }
 
     private void checkDarkUserOverlays(
             int currentUser,
-            Runnable onComplete,
             boolean isBlackMode
     ) {
         OverlayManagerTransaction.Builder transaction = getTransactionBuilder();
@@ -276,10 +290,6 @@ public class ThemeOverlayApplier implements Dumpable {
             transaction.setEnabled(getOverlayID(OVERLAY_BLACK_THEME), isBlackMode, currentUser);
             transaction.setEnabled(getOverlayID("android:neutral"), !isBlackMode, currentUser);
             mOverlayManager.commit(transaction.build());
-            if (onComplete != null) {
-                Log.d(TAG, "Executing onComplete runnable");
-                mMainExecutor.execute(onComplete);
-            }
         } catch (SecurityException | IllegalStateException e) {
             Log.e(TAG, "setEnabled failed", e);
         }
