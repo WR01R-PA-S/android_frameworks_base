@@ -48,6 +48,7 @@ import com.android.systemui.statusbar.phone.StatusBarLocation
 import com.android.systemui.statusbar.pipeline.mobile.domain.model.SignalIconModel
 import com.android.systemui.statusbar.pipeline.mobile.ui.MobileViewLogger
 import com.android.systemui.statusbar.pipeline.mobile.ui.viewmodel.LocationBasedMobileViewModel
+import com.android.systemui.statusbar.pipeline.netspeed.ui.binder.NetworkSpeedViewBinder
 import com.android.systemui.statusbar.pipeline.shared.ui.binder.ModernStatusBarViewBinding
 import com.android.systemui.statusbar.pipeline.shared.ui.binder.ModernStatusBarViewVisibilityHelper
 import com.android.systemui.statusbar.pipeline.shared.ui.binder.StatusBarViewBinderConstants.ALPHA_ACTIVE
@@ -55,6 +56,7 @@ import com.android.systemui.statusbar.pipeline.shared.ui.binder.StatusBarViewBin
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 private data class Colors(
@@ -77,12 +79,14 @@ object MobileIconBinder {
         val activityOut = view.requireViewById<ImageView>(R.id.mobile_out)
         val networkTypeView = view.requireViewById<ImageView>(R.id.mobile_type)
         val networkTypeContainer = view.requireViewById<FrameLayout>(R.id.mobile_type_container)
+        val networkTypeSpace = view.requireViewById<Space>(R.id.mobile_type_space)
         val iconView = view.requireViewById<ImageView>(R.id.mobile_signal)
         val mobileDrawable = SignalDrawable(view.context)
         val mobileHdView = view.requireViewById<ImageView>(R.id.mobile_hd)
         val mobileHdSpace = view.requireViewById<Space>(R.id.mobile_hd_space)
         val dotView = view.requireViewById<StatusBarIconView>(R.id.status_bar_dot)
         val volteView = view.requireViewById<ImageView>(R.id.mobile_volte)
+        val networkSpeedView = view.requireViewById<ViewGroup>(R.id.network_speed)
 
         view.isVisible = viewModel.isVisible.value
         iconView.isVisible = true
@@ -178,6 +182,7 @@ object MobileIconBinder {
                                 if (dataTypeId != null
                                     && viewModel.location != StatusBarLocation.SHADE_CARRIER_GROUP)
                                     VISIBLE else GONE
+                            networkTypeSpace.visibility = networkTypeContainer.visibility
 
                             if (prevVis != networkTypeContainer.visibility) {
                                 view.requestLayout()
@@ -294,6 +299,12 @@ object MobileIconBinder {
                 }
             }
         }
+
+        NetworkSpeedViewBinder.bind(
+            view = networkSpeedView,
+            icon = viewModel.networkSpeedIcon,
+            iconTint = iconTint.map { it.tint }
+        )
 
         return object : ModernStatusBarViewBinding {
             override fun getShouldIconBeVisible(): Boolean {
