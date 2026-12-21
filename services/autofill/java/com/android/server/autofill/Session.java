@@ -3092,10 +3092,12 @@ final class Session implements RemoteFillService.FillServiceCallbacks, ViewState
             return;
         }
 
-        // Get a handle to the RemoteAugmentedAutofillService. In
+        // Check if the RemoteAugmentedAutofillService is present. In
         // AutofillManagerServiceImpl.updateRemoteAugmentedAutofillService() we invalidate sessions
         // whenever the service changes, so there should never be a case when we get here and the
         // remote service instance is not present or different.
+        @SuppressWarnings("GuardedBy") // ErrorProne says we need to use mService.mLock, but it's
+        // actually the same object as mLock.
         final RemoteAugmentedAutofillService remoteAugmentedAutofillService =
                 mService.getRemoteAugmentedAutofillServiceIfCreatedLocked();
         if (remoteAugmentedAutofillService == null) {
@@ -3116,13 +3118,6 @@ final class Session implements RemoteFillService.FillServiceCallbacks, ViewState
         // Notify the Augmented Autofill provider of the dataset that was selected.
         final Bundle clientState = data.getBundle(AutofillManager.EXTRA_CLIENT_STATE);
         mService.logAugmentedAutofillSelected(id, dataset.getId(), clientState);
-
-        // For any content URIs, grant URI permissions to the target app before filling.
-        if (content != null) {
-            final AutofillUriGrantsManager autofillUgm =
-                    remoteAugmentedAutofillService.getAutofillUriGrantsManager();
-            autofillUgm.grantUriPermissions(mComponentName, mActivityToken, userId, content);
-        }
 
         // Fill the value into the field.
         if (sDebug) {
@@ -5115,11 +5110,17 @@ final class Session implements RemoteFillService.FillServiceCallbacks, ViewState
         // Try to get the custom Icon, if one was passed through FillResponse
         int iconResourceId = response.getIconResourceId();
         if (iconResourceId != 0) {
-            serviceIcon = mService.getMaster().getContext().getPackageManager()
-                .getDrawable(
-                    mService.getServicePackageName(),
-                    iconResourceId,
-                    null);
+            long token = Binder.clearCallingIdentity();
+            try {
+                serviceIcon =
+                        mService.getMaster()
+                                .getContext()
+                                .getPackageManager()
+                                .getDrawable(
+                                        mService.getServicePackageName(), iconResourceId, null);
+            } finally {
+                Binder.restoreCallingIdentity(token);
+            }
         }
 
         // Custom icon wasn't fetched, use the default package icon instead
@@ -5145,11 +5146,19 @@ final class Session implements RemoteFillService.FillServiceCallbacks, ViewState
         // Try to get the custom Service name, if one was passed through FillResponse
         int customServiceNameId = response.getServiceDisplayNameResourceId();
         if (customServiceNameId != 0) {
-            serviceLabel = mService.getMaster().getContext().getPackageManager()
-                .getText(
-                    mService.getServicePackageName(),
-                    customServiceNameId,
-                    null);
+            long token = Binder.clearCallingIdentity();
+            try {
+                serviceLabel =
+                        mService.getMaster()
+                                .getContext()
+                                .getPackageManager()
+                                .getText(
+                                        mService.getServicePackageName(),
+                                        customServiceNameId,
+                                        null);
+            } finally {
+                Binder.restoreCallingIdentity(token);
+            }
         }
 
         // Custom label wasn't fetched, use the default package name instead

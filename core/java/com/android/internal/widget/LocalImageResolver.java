@@ -34,6 +34,8 @@ import android.util.Size;
 import com.android.internal.annotations.VisibleForTesting;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.Locale;
 
 /** A class to extract Drawables from a MessagingStyle/ConversationStyle message. */
 public class LocalImageResolver {
@@ -45,6 +47,12 @@ public class LocalImageResolver {
 
     @VisibleForTesting
     static final int DEFAULT_MAX_SAFE_ICON_SIZE_PX = 480;
+
+    /**
+     * If an image is larger than this, we won't even attempt to decode it, as we risk taking up all
+     * of the device memory.
+     */
+    private static final int DEFAULT_DECODE_HARD_LIMIT_PX = 4096;
 
     /**
      * Resolve an image from the given Uri using {@link ImageDecoder} if it contains a
@@ -109,7 +117,7 @@ public class LocalImageResolver {
                         return tintDrawable(icon, result);
                     }
                 }
-                break;
+                return null;
             case Icon.TYPE_RESOURCE:
                 Resources res = resolveResourcesForIcon(context, icon);
                 if (res == null) {
@@ -117,15 +125,33 @@ public class LocalImageResolver {
                     return icon.loadDrawable(context);
                 }
 
-                Drawable result = resolveImage(res, icon.getResId(), maxWidth, maxHeight);
-                if (result != null) {
-                    return tintDrawable(icon, result);
+                try {
+                    Drawable result = resolveImage(res, icon.getResId(), maxWidth, maxHeight);
+                    if (result != null) {
+                        return tintDrawable(icon, result);
+                    }
+                } catch (UnsupportedImageException e) {
+                    return null;
                 }
                 break;
+            case Icon.TYPE_DATA:
+                if (icon.getDataBytes() != null) {
+                    final ImageDecoder.Source source = ImageDecoder.createSource(
+                            ByteBuffer.wrap(icon.getDataBytes(), icon.getDataOffset(),
+                                    icon.getDataLength()));
+                    try {
+                        Drawable result = resolveImage(source, maxWidth, maxHeight);
+                        if (result != null) {
+                            return tintDrawable(icon, result);
+                        }
+                    } catch (UnsupportedImageException e) {
+                        return null;
+                    }
+                }
+                return null;
             case Icon.TYPE_BITMAP:
             case Icon.TYPE_ADAPTIVE_BITMAP:
                 return resolveBitmapImage(icon, context, maxWidth, maxHeight);
-            case Icon.TYPE_DATA:    // We can't really improve on raw data images.
             default:
                 break;
         }
@@ -149,7 +175,11 @@ public class LocalImageResolver {
     public static Drawable resolveImage(Uri uri, Context context, int maxWidth, int maxHeight) {
         final ImageDecoder.Source source =
                 ImageDecoder.createSource(context.getContentResolver(), uri);
-        return resolveImage(source, maxWidth, maxHeight);
+        try {
+            return resolveImage(source, maxWidth, maxHeight);
+        } catch (UnsupportedImageException e) {
+            return null;
+        }
     }
 
     /**
@@ -161,12 +191,16 @@ public class LocalImageResolver {
     public static Drawable resolveImage(@DrawableRes int resId, Context context, int maxWidth,
             int maxHeight) {
         final ImageDecoder.Source source = ImageDecoder.createSource(context.getResources(), resId);
-        return resolveImage(source, maxWidth, maxHeight);
+        try {
+            return resolveImage(source, maxWidth, maxHeight);
+        } catch (UnsupportedImageException e) {
+            return null;
+        }
     }
 
     @Nullable
     private static Drawable resolveImage(Resources res, @DrawableRes int resId, int maxWidth,
-            int maxHeight) {
+            int maxHeight) throws UnsupportedImageException {
         final ImageDecoder.Source source = ImageDecoder.createSource(res, resId);
         return resolveImage(source, maxWidth, maxHeight);
     }
@@ -210,9 +244,17 @@ public class LocalImageResolver {
         return drawable;
     }
 
-    private static Drawable resolveImage(ImageDecoder.Source source, int maxWidth, int maxHeight) {
+    private static class UnsupportedImageException extends RuntimeException {
+        UnsupportedImageException(String message) {
+            super(message);
+        }
+    }
+
+    private static Drawable resolveImage(ImageDecoder.Source source, int maxWidth, int maxHeight)
+            throws UnsupportedImageException {
         try {
             return ImageDecoder.decodeDrawable(source, (decoder, info, unused) -> {
+                checkHeader(info);
                 if (maxWidth <= 0 || maxHeight <= 0) {
                     return;
                 }
@@ -251,13 +293,51 @@ public class LocalImageResolver {
 
     private static void onHeaderDecoded(ImageDecoder decoder, ImageDecoder.ImageInfo info,
             int maxWidth, int maxHeight) {
+        checkHeader(info);
         final Size size = info.getSize();
+
         final int originalSize = Math.max(size.getHeight(), size.getWidth());
         final int maxSize = Math.max(maxWidth, maxHeight);
         final double ratio = (originalSize > maxSize)
                 ? originalSize * 1f / maxSize
                 : 1.0;
         decoder.setTargetSampleSize(getPowerOfTwoForSampleRatio(ratio));
+    }
+
+    private static void checkHeader(ImageDecoder.ImageInfo info) throws UnsupportedImageException {
+        final Size size = info.getSize();
+
+        final String mimeType = info.getMimeType();
+        boolean isAllowedCodec = false;
+        if (mimeType != null) {
+            switch (mimeType.toLowerCase(Locale.US)) {
+                case "image/png":
+                case "image/jpeg":
+                case "image/webp":
+                case "image/gif":
+                case "image/bmp":
+                case "image/x-ico":
+                case "image/vnd.wap.wbmp":
+                case "image/heif":
+                case "image/heic":
+                case "image/avif":
+                    isAllowedCodec = true;
+                    break;
+            }
+        }
+        if (!isAllowedCodec) {
+            throw new UnsupportedImageException(
+                    "Image mime type (" + mimeType + ") is not allowed.");
+        }
+
+        if (size.getWidth() > DEFAULT_DECODE_HARD_LIMIT_PX
+                || size.getHeight() > DEFAULT_DECODE_HARD_LIMIT_PX) {
+            // The image is larger than what we can reasonably expect to decode without filling up
+            // the device memory, so let's bail.
+            throw new UnsupportedImageException(
+                    "Image dimensions (" + size.getWidth() + "x" + size.getHeight()
+                            + ") exceed the maximum allowed size.");
+        }
     }
 
     /**

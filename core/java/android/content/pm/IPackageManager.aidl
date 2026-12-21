@@ -396,11 +396,6 @@ interface IPackageManager {
     int getApplicationEnabledSetting(in String packageName, int userId);
 
     /**
-     * Logs process start information (including APK hash) to the security log.
-     */
-    void logAppProcessStartIfNeeded(String packageName, String processName, int uid, String seinfo, String apkFile, int pid);
-
-    /**
      * As per {@link android.content.pm.PackageManager#flushPackageRestrictionsAsUser}.
      */
     void flushPackageRestrictionsAsUser(in int userId);
@@ -484,9 +479,12 @@ interface IPackageManager {
      * @param packageName The package name of the application whose cache
      * files need to be deleted
      * @param observer a callback used to notify when the operation is completed.
+     * @param userId the user to delete application data for
+     * @param restorePregrantedPermissions whether to restore the pre-granted permissions, or leave
+     *        them untouched
      */
     @EnforcePermission("CLEAR_APP_USER_DATA")
-    void clearApplicationUserData(in String packageName, IPackageDataObserver observer, int userId);
+    void clearApplicationUserData(in String packageName, IPackageDataObserver observer, int userId, boolean restorePregrantedPermissions);
 
     /**
      * Clear the profile data of an application.

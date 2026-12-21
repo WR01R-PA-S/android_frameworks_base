@@ -51,6 +51,7 @@ import android.util.AttributeSet;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.util.LongSparseArray;
+import android.util.Size;
 import android.util.Slog;
 import android.util.TypedValue;
 import android.util.Xml;
@@ -94,6 +95,8 @@ public class ResourcesImpl {
     private static final boolean TRACE_FOR_MISS_PRELOAD = false; // Do we still need it?
 
     private static final int ID_OTHER = 0x01000004;
+
+    private static final int MAX_ICON_SIZE = 2048;
 
     private static final Object sSync = new Object();
 
@@ -200,9 +203,25 @@ public class ResourcesImpl {
     @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.R, trackingBug = 170729553)
     public ResourcesImpl(@NonNull AssetManager assets, @Nullable DisplayMetrics metrics,
             @Nullable Configuration config, @NonNull DisplayAdjustments displayAdjustments) {
-        mAssets = assets;
-        mAppliedSharedLibsHash =
-                ResourcesManager.getInstance().updateResourceImplWithRegisteredLibs(this);
+        // Don't reuse assets by default as we have no control over whether they're already
+        // inside some other ResourcesImpl.
+        this(assets, metrics, config, displayAdjustments, false);
+    }
+
+    public ResourcesImpl(@NonNull ResourcesImpl orig) {
+        // We know for sure that the other assets are in use, so can't reuse the object here.
+        this(orig.getAssets(), orig.getMetrics(), orig.getConfiguration(),
+                orig.getDisplayAdjustments(), false);
+    }
+
+    public ResourcesImpl(@NonNull AssetManager assets, @Nullable DisplayMetrics metrics,
+            @Nullable Configuration config, @NonNull DisplayAdjustments displayAdjustments,
+            boolean reuseAssets) {
+        final var assetsAndHash =
+                ResourcesManager.getInstance().updateResourceImplAssetsWithRegisteredLibs(assets,
+                        reuseAssets);
+        mAssets = assetsAndHash.first;
+        mAppliedSharedLibsHash = assetsAndHash.second;
         mMetrics.setToDefaults();
         mDisplayAdjustments = displayAdjustments;
         mConfiguration.setToDefaults();
@@ -447,32 +466,56 @@ public class ResourcesImpl {
                 // the framework.
                 mDisplayAdjustments.getCompatibilityInfo().applyToDisplayMetrics(mMetrics);
 
-                final @Config int configChanges = calcConfigChanges(config);
+                final @Config int configChanges = applyConfigChanges(config);
 
                 // If even after the update there are no Locales set, grab the default locales.
-                LocaleList locales = mConfiguration.getLocales();
-                if (locales.isEmpty()) {
-                    locales = LocaleList.getDefault();
-                    mConfiguration.setLocales(locales);
+                LocaleList configLocales = mConfiguration.getLocales();
+                if (configLocales.isEmpty()) {
+                    configLocales = LocaleList.getDefault();
+                    mConfiguration.setLocales(configLocales);
                 }
+
+                // Note: `locales` should be a list in the following order:
+                // 1. App-specific locales (typically at most one, set by the user in settings)
+                // 2. One or more system locales
 
                 String[] selectedLocales = null;
                 String defaultLocale = null;
                 LocaleConfig lc = ResourcesManager.getInstance().getLocaleConfig();
                 if ((configChanges & ActivityInfo.CONFIG_LOCALE) != 0) {
-                    if (locales.size() > 1) {
+                    if (configLocales.size() > 1) {
+                        // There is more than one locale in the configuration. We need to update
+                        // the locales in the configuration based on what is supported by the app
+                        // so that we will use the same locales on other non-locale config changes.
+
+                        Locale[] intersection = null;
                         if (Flags.defaultLocale() && (lc.getDefaultLocale() != null)) {
-                            Locale[] intersection =
-                                    locales.getIntersection(lc.getSupportedLocales());
-                            mConfiguration.setLocales(new LocaleList(intersection));
-                            selectedLocales = new String[intersection.length];
-                            for (int i = 0; i < intersection.length; i++) {
-                                selectedLocales[i] =
-                                        adjustLanguageTag(intersection[i].toLanguageTag());
+                            // Note: getIntersection() returns a list of locales in the same order
+                            // currently in `configLocales`, which is desired (i.e., app-specific
+                            // locales first before system locales).
+                            defaultLocale = adjustLanguageTag(
+                                    lc.getDefaultLocale().toLanguageTag());
+                            intersection =
+                                    configLocales.getIntersection(
+                                            lc.getSupportedLocales());
+                            if (intersection.length > 0) {
+                                mConfiguration.setLocales(new LocaleList(intersection));
+                                selectedLocales = new String[intersection.length];
+                                for (int i = 0; i < intersection.length; i++) {
+                                    selectedLocales[i] =
+                                            adjustLanguageTag(intersection[i].toLanguageTag());
+                                }
+                                Slog.v(TAG, "Updating configuration, with default locale "
+                                        + defaultLocale + " and selected locales "
+                                        + Arrays.toString(selectedLocales));
                             }
-                            defaultLocale =
-                                    adjustLanguageTag(lc.getDefaultLocale().toLanguageTag());
-                        } else {
+                        }
+
+                        if (intersection == null || intersection.length == 0) {
+                            // This is the fallback behavior when multi-locale is not enabled,
+                            // or when there was no intersection between the app's supported
+                            // locales and the locales in the configuration.
+
                             String[] availableLocales;
                             // The LocaleList has changed. We must query the AssetManager's
                             // available Locales and figure out the best matching Locale in the new
@@ -487,29 +530,44 @@ public class ResourcesImpl {
                             }
 
                             if (availableLocales != null) {
-                                final Locale bestLocale = locales.getFirstMatchWithEnglishSupported(
-                                        availableLocales);
+                                final Locale bestLocale =
+                                        configLocales.getFirstMatchWithEnglishSupported(
+                                                availableLocales);
                                 if (bestLocale != null) {
                                     selectedLocales = new String[]{
                                             adjustLanguageTag(bestLocale.toLanguageTag())};
-                                    if (!bestLocale.equals(locales.get(0))) {
+                                    if (!bestLocale.equals(configLocales.get(0))) {
+                                        // There was an locale available in the app that matched.
+                                        // Update the configuration so that it goes first.
                                         mConfiguration.setLocales(
-                                                new LocaleList(bestLocale, locales));
+                                                new LocaleList(bestLocale, configLocales));
+                                        Slog.v(TAG, "Updating configuration with selected locales "
+                                                + Arrays.toString(selectedLocales));
                                     }
                                 }
                             }
                         }
                     }
                 }
-                if (selectedLocales == null) {
+
+                if (selectedLocales == null || selectedLocales.length == 0) {
+                    // Either:
+                    // 1. The locales were not changed in the configuration, in which case we
+                    //    use whatever was last set in the configuration.
+                    // 2. Locales changed, but there was only one locale in the configuration, in
+                    //    which case we simply use that locale.
+                    // 3. Locales changed, and there were multiple locales in the configuration,
+                    //    but the app does not support any of them, so we use whatever locales are
+                    //    currently in the configuration.
                     if (Flags.defaultLocale() && (lc.getDefaultLocale() != null)) {
-                        selectedLocales = new String[locales.size()];
-                        for (int i = 0; i < locales.size(); i++) {
-                            selectedLocales[i] = adjustLanguageTag(locales.get(i).toLanguageTag());
+                        selectedLocales = new String[configLocales.size()];
+                        for (int i = 0; i < configLocales.size(); i++) {
+                            selectedLocales[i] =
+                                    adjustLanguageTag(configLocales.get(i).toLanguageTag());
                         }
                     } else {
                         selectedLocales = new String[]{
-                                adjustLanguageTag(locales.get(0).toLanguageTag())};
+                                adjustLanguageTag(configLocales.get(0).toLanguageTag())};
                     }
                 }
 
@@ -589,7 +647,7 @@ public class ResourcesImpl {
      * @param config the new configuration
      * @return bitmask of config changes
      */
-    public @Config int calcConfigChanges(@Nullable Configuration config) {
+    public @Config int applyConfigChanges(@Nullable Configuration config) {
         if (config == null) {
             // If there is no configuration, assume all flags have changed.
             return 0xFFFFFFFF;
@@ -692,10 +750,17 @@ public class ResourcesImpl {
     Drawable loadDrawable(@NonNull Resources wrapper, @NonNull TypedValue value, int id,
             int density, @Nullable Resources.Theme theme)
             throws NotFoundException {
+        return loadDrawable(wrapper, value, id, density, theme, /* isCapped= */ false);
+    }
+
+    @Nullable
+    Drawable loadDrawable(@NonNull Resources wrapper, @NonNull TypedValue value, int id,
+            int density, @Nullable Resources.Theme theme, boolean isCapped)
+            throws NotFoundException {
         // If the drawable's XML lives in our current density qualifier,
         // it's okay to use a scaled version from the cache. Otherwise, we
         // need to actually load the drawable from XML.
-        final boolean useCache = density == 0 || value.density == mMetrics.densityDpi;
+        final boolean useCache = (density == 0 || value.density == mMetrics.densityDpi);
 
         // Pretend the requested density is actually the display density. If
         // the drawable returned is not the requested density, then force it
@@ -732,7 +797,7 @@ public class ResourcesImpl {
             } else {
                 isColorDrawable = false;
                 caches = mDrawableCache;
-                key = (((long) value.assetCookie) << 32) | value.data;
+                key = cacheKeyForCookieAsset(value.assetCookie, value.data, isCapped);
             }
 
             int cacheGeneration = caches.getGeneration();
@@ -763,7 +828,7 @@ public class ResourcesImpl {
             } else if (isColorDrawable) {
                 dr = new ColorDrawable(value.data);
             } else {
-                dr = loadDrawableForCookie(wrapper, value, id, density);
+                dr = loadDrawableForCookie(wrapper, value, id, density, isCapped);
             }
             // DrawableContainer' constant state has drawables instances. In order to leave the
             // constant state intact in the cache, we need to create a new DrawableContainer after
@@ -834,7 +899,10 @@ public class ResourcesImpl {
                 }
             } else {
                 if (verifyPreloadConfig(
-                        changingConfigs, ActivityInfo.CONFIG_LAYOUT_DIRECTION, value.resourceId, "drawable")) {
+                        changingConfigs,
+                        ActivityInfo.CONFIG_LAYOUT_DIRECTION,
+                        value.resourceId,
+                        "drawable")) {
                     if ((changingConfigs & ActivityInfo.CONFIG_LAYOUT_DIRECTION) == 0) {
                         // If this resource does not vary based on layout direction,
                         // we can put it in all of the preload maps.
@@ -895,12 +963,15 @@ public class ResourcesImpl {
      */
     @Nullable
     private Drawable decodeImageDrawable(@NonNull AssetInputStream ais,
-            @NonNull Resources wrapper, @NonNull TypedValue value) {
+            @NonNull Resources wrapper, @NonNull TypedValue value, boolean isCapped) {
         ImageDecoder.Source src = new ImageDecoder.AssetInputStreamSource(ais,
                 wrapper, value);
         try {
             return ImageDecoder.decodeDrawable(src, (decoder, info, s) -> {
                 decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+                if (isCapped) {
+                    capImageSize(decoder, info);
+                }
             });
         } catch (IOException ioe) {
             // This is okay. This may be something that ImageDecoder does not
@@ -910,17 +981,49 @@ public class ResourcesImpl {
     }
 
     @Nullable
-    private Drawable decodeImageDrawable(@NonNull FileInputStream fis, @NonNull Resources wrapper) {
+    private Drawable decodeImageDrawable(@NonNull FileInputStream fis, @NonNull Resources wrapper,
+            boolean isCapped) {
         ImageDecoder.Source src = ImageDecoder.createSource(wrapper, fis);
         try {
             return ImageDecoder.decodeDrawable(src, (decoder, info, s) -> {
                 decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+                if (isCapped) {
+                    capImageSize(decoder, info);
+                }
             });
         } catch (IOException ioe) {
             // This is okay. This may be something that ImageDecoder does not
             // support, like SVG.
             return null;
         }
+    }
+
+    private void capImageSize(@NonNull ImageDecoder decoder, @NonNull ImageDecoder.ImageInfo info) {
+        Size size = info.getSize();
+        int originalWidth = size.getWidth();
+        int originalHeight = size.getHeight();
+        if (originalWidth > MAX_ICON_SIZE || originalHeight > MAX_ICON_SIZE) {
+            int maxDm = Math.max(originalWidth, originalHeight);
+            int targetWidth = Math.max(1, (int) (((long) originalWidth * MAX_ICON_SIZE) / maxDm));
+            int targetHeight = Math.max(1, (int) (((long) originalHeight * MAX_ICON_SIZE) / maxDm));
+            decoder.setTargetSize(targetWidth, targetHeight);
+        }
+    }
+
+    /**
+     * Generates a unique 64-bit cache key from the asset cookie and resource data offset.
+     *
+     * Key Structure (64-bit long):
+     * - Bit 63 (MSB): Partition flag. Set to 1 if the resource is capped (downsampled) to
+     *                 guarantee cache isolation. Set to 0 for standard (uncapped) resources.
+     * - Bits 32-62: Asset cookie (shifted left by 32). Identifies the source package/APK.
+     * - Bits 0-31: Resource data offset/identifier.
+     */
+    private static long cacheKeyForCookieAsset(int assetCookie, int data, boolean isCapped) {
+        long key = (((long) assetCookie) << 32) | data;
+        // assetCookie is always positive - it's 1-based index allocated by native AssetManager.
+        // So, (assetCookie << 32) will always have 0 at bit 31, leaving it free for manipulation.
+        return isCapped ? (key | (1L << 63)) : key;
     }
 
     /**
@@ -930,7 +1033,7 @@ public class ResourcesImpl {
      */
     @Nullable
     private Drawable loadDrawableForCookie(@NonNull Resources wrapper, @NonNull TypedValue value,
-            int id, int density) {
+            int id, int density, boolean isCapped) {
         if (value.string == null) {
             throw new NotFoundException("Resource \"" + getResourceName(id) + "\" ("
                     + Integer.toHexString(id) + ") is not a Drawable (color or path): " + value);
@@ -991,12 +1094,12 @@ public class ResourcesImpl {
                             offset,
                             size);
                     FileInputStream is = afd.createInputStream();
-                    dr = decodeImageDrawable(is, wrapper);
+                    dr = decodeImageDrawable(is, wrapper, isCapped);
                 } else {
                     final InputStream is = mAssets.openNonAsset(
                             value.assetCookie, file, AssetManager.ACCESS_STREAMING);
                     final AssetInputStream ais = (AssetInputStream) is;
-                    dr = decodeImageDrawable(ais, wrapper, value);
+                    dr = decodeImageDrawable(ais, wrapper, value, isCapped);
                 }
             } finally {
                 stack.pop();
@@ -1096,7 +1199,8 @@ public class ResourcesImpl {
     @Nullable
     private ComplexColor loadComplexColorFromName(Resources wrapper, Resources.Theme theme,
             TypedValue value, int id) {
-        final long key = (((long) value.assetCookie) << 32) | value.data;
+        final long key = cacheKeyForCookieAsset(value.assetCookie, value.data,
+                /* isCapped= */ false);
         final ConfigurationBoundResourceCache<ComplexColor> cache = mComplexColorCache;
         ComplexColor complexColor = cache.getInstance(key, wrapper, theme);
         if (complexColor != null) {
@@ -1140,7 +1244,8 @@ public class ResourcesImpl {
             }
         }
 
-        final long key = (((long) value.assetCookie) << 32) | value.data;
+        final long key = cacheKeyForCookieAsset(value.assetCookie, value.data,
+                /* isCapped= */ false);
 
         // Handle inline color definitions.
         if (value.type >= TypedValue.TYPE_FIRST_COLOR_INT
@@ -1182,7 +1287,8 @@ public class ResourcesImpl {
             }
         }
 
-        final long key = (((long) value.assetCookie) << 32) | value.data;
+        final long key = cacheKeyForCookieAsset(value.assetCookie, value.data,
+                /* isCapped= */ false);
 
         // Handle inline color definitions.
         if (value.type >= TypedValue.TYPE_FIRST_COLOR_INT

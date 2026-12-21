@@ -16,6 +16,8 @@
 package com.android.server.autofill.ui;
 
 import static android.service.autofill.FillResponse.FLAG_CREDENTIAL_MANAGER_RESPONSE;
+import static android.view.WindowManager.LayoutParams.PRIVATE_FLAG_LAYOUT_CHILD_WINDOW_IN_PARENT_FRAME;
+import static android.view.WindowManager.LayoutParams.SYSTEM_FLAG_HIDE_NON_SYSTEM_OVERLAY_WINDOWS;
 
 import static com.android.server.autofill.Helper.paramsToString;
 import static com.android.server.autofill.Helper.sDebug;
@@ -107,6 +109,7 @@ final class FillUi {
             new AutofillWindowPresenter();
 
     private final @NonNull Context mContext;
+    private final @NonNull Context mUserContext;
 
     private final @NonNull AnchoredWindow mWindow;
 
@@ -141,11 +144,12 @@ final class FillUi {
         return context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK);
     }
 
+    // System has all permissions, see b/228957088
+    @SuppressWarnings("AndroidFrameworkRequiresPermission")
     FillUi(@NonNull Context context, @NonNull FillResponse response,
             @NonNull AutofillId focusedViewId, @Nullable String filterText,
-            @NonNull OverlayControl overlayControl, @NonNull CharSequence serviceLabel,
-            @NonNull Drawable serviceIcon, boolean nightMode, int maxInputLengthForAutofill,
-            @NonNull Callback callback) {
+            @NonNull CharSequence serviceLabel, @NonNull Drawable serviceIcon,
+            boolean nightMode, int maxInputLengthForAutofill, @NonNull Callback callback) {
         if (sVerbose) {
             Slogf.v(TAG, "nightMode: %b displayId: %d", nightMode, context.getDisplayId());
         }
@@ -154,6 +158,7 @@ final class FillUi {
         mFullScreen = isFullScreen(context);
         mContext = new ContextThemeWrapper(context, mThemeId);
         mMaxInputLengthForAutofill = maxInputLengthForAutofill;
+        mUserContext = Helper.getUserContext(mContext);
 
         final LayoutInflater inflater = LayoutInflater.from(mContext);
 
@@ -245,7 +250,7 @@ final class FillUi {
                     throw new RuntimeException("Permission error accessing RemoteView");
                 }
                 content = response.getPresentation().applyWithTheme(
-                        mContext, decor, interceptionHandler, mThemeId);
+                        mUserContext, decor, interceptionHandler, mThemeId);
                 container.addView(content);
             } catch (RuntimeException e) {
                 callback.onCanceled();
@@ -273,7 +278,7 @@ final class FillUi {
                 mContentHeight = content.getMeasuredHeight();
             }
 
-            mWindow = new AnchoredWindow(decor, overlayControl);
+            mWindow = new AnchoredWindow(decor);
             requestShowFillUi();
         } else {
             final int datasetCount = response.getDatasets().size();
@@ -286,7 +291,7 @@ final class FillUi {
             if (headerPresentation != null) {
                 interactionBlocker = newInteractionBlocker();
                 mHeader = headerPresentation.applyWithTheme(
-                        mContext, null, interactionBlocker, mThemeId);
+                        mUserContext, null, interactionBlocker, mThemeId);
                 final LinearLayout headerContainer =
                         decor.findViewById(R.id.autofill_dataset_header);
                 applyCancelAction(mHeader, response.getCancelIds());
@@ -305,7 +310,7 @@ final class FillUi {
                         interactionBlocker = newInteractionBlocker();
                     }
                     mFooter = footerPresentation.applyWithTheme(
-                            mContext, null, interactionBlocker, mThemeId);
+                            mUserContext, null, interactionBlocker, mThemeId);
                     applyCancelAction(mFooter, response.getCancelIds());
                     // Footer not supported on some platform e.g. TV
                     if (sVerbose) Slog.v(TAG, "adding footer");
@@ -334,7 +339,7 @@ final class FillUi {
                     try {
                         if (sVerbose) Slog.v(TAG, "setting remote view for " + focusedViewId);
                         view = presentation.applyWithTheme(
-                                mContext, null, interceptionHandler, mThemeId);
+                                mUserContext, null, interceptionHandler, mThemeId);
                     } catch (RuntimeException e) {
                         Slog.e(TAG, "Error inflating remote views", e);
                         continue;
@@ -383,7 +388,7 @@ final class FillUi {
             }
 
             applyNewFilterText();
-            mWindow = new AnchoredWindow(decor, overlayControl);
+            mWindow = new AnchoredWindow(decor);
         }
     }
 
@@ -708,7 +713,6 @@ final class FillUi {
     }
 
     final class AnchoredWindow {
-        private final @NonNull OverlayControl mOverlayControl;
         private final WindowManager mWm;
         private final View mContentView;
         private boolean mShowing;
@@ -720,10 +724,9 @@ final class FillUi {
          *
          * @param contentView content of the window
          */
-        AnchoredWindow(View contentView, @NonNull OverlayControl overlayControl) {
+        AnchoredWindow(View contentView) {
             mWm = contentView.getContext().getSystemService(WindowManager.class);
             mContentView = contentView;
-            mOverlayControl = overlayControl;
         }
 
         /**
@@ -737,11 +740,11 @@ final class FillUi {
             try {
                 params.packageName = "android";
                 params.setTitle("Autofill UI"); // Title is set for debugging purposes
+                sanitizeLayoutParams(params);
                 if (!mShowing) {
                     params.accessibilityTitle = mContentView.getContext()
                             .getString(R.string.autofill_picker_accessibility_title);
                     mWm.addView(mContentView, params);
-                    mOverlayControl.hideOverlays();
                     mShowing = true;
                     int numShownDatasets = (mAdapter == null) ? 0 : mAdapter.getCount();
                     mCallback.onShown(numShownDatasets);
@@ -758,6 +761,43 @@ final class FillUi {
                 Slog.wtf(TAG, "Exception showing window " + params, e);
                 mCallback.onDestroy();
             }
+        }
+
+        /**
+         * Sanitizes WindowManager.LayoutParams sent from the client process over Binder IPC.
+         * Since system_server adds this window, we must defensively treat client parameters
+         * as untrusted inputs to prevent privilege escalation (e.g., overlay hijacking).
+         */
+        private void sanitizeLayoutParams(WindowManager.LayoutParams params) {
+            // Sanitize window type to prevent drawing arbitrary privileged system overlays.
+            // Note that we use server-controlled mFullScreen instead of client's width to prevent
+            // spoofing. This is equivalent because FillUi's mFullScreen sets width to MATCH_PARENT,
+            // which AutofillPopupWindow uses to determine its fullscreen status.
+            params.type = android.view.autofill.Helper.getLayoutType(mFullScreen);
+
+            // Alpha must be opaque to prevent clickjacking/tapjacking.
+            // Default in WindowManager.LayoutParams is 1.0f.
+            params.alpha = 1.0f;
+
+            // Clear other private flags to prevent bypassing safety checks.
+            // Default is configured in PopupWindow#createPopupLayoutParams.
+            params.privateFlags = PRIVATE_FLAG_LAYOUT_CHILD_WINDOW_IN_PARENT_FRAME;
+            // SYSTEM_FLAG_HIDE_NON_SYSTEM_OVERLAY_WINDOWS protects security-sensitive system
+            // overlay views from tapjacking by preventing non-system overlays from drawing on top
+            // of this window.
+            params.privateFlags |= SYSTEM_FLAG_HIDE_NON_SYSTEM_OVERLAY_WINDOWS;
+
+            // Sanitize window flags to prevent clickjacking or overlay bypass.
+            // Defaults are configured in PopupWindow#createPopupLayoutParams (via computeFlags).
+            params.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            params.flags &= ~WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
+
+            // LINT.IfChange(sanitize_window_flags)
+            params.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL;
+            params.flags |= WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH;
+            // LINT.ThenChange(
+            // /core/java/android/view/autofill/AutofillPopupWindow.java:set_window_flags
+            // )
         }
 
         /**
@@ -781,8 +821,6 @@ final class FillUi {
                 if (destroyCallbackOnError) {
                     mCallback.onDestroy();
                 }
-            } finally {
-                mOverlayControl.showOverlays();
             }
         }
     }
@@ -812,6 +850,7 @@ final class FillUi {
         pw.print(prefix); pw.print("mContentHeight: "); pw.println(mContentHeight);
         pw.print(prefix); pw.print("mDestroyed: "); pw.println(mDestroyed);
         pw.print(prefix); pw.print("mContext: "); pw.println(mContext);
+        pw.print(prefix); pw.print("mUserContext: "); pw.println(mUserContext);
         pw.print(prefix); pw.print("theme id: "); pw.print(mThemeId);
         switch (mThemeId) {
             case THEME_ID_DARK:

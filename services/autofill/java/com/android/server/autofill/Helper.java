@@ -16,10 +16,13 @@
 
 package com.android.server.autofill;
 
+import static android.Manifest.permission.INTERACT_ACROSS_USERS;
+
 import static com.android.server.autofill.Helper.sDebug;
 
 import android.annotation.NonNull;
 import android.annotation.Nullable;
+import android.annotation.RequiresPermission;
 import android.annotation.UserIdInt;
 import android.app.ActivityManager;
 import android.app.assist.AssistStructure;
@@ -28,10 +31,14 @@ import android.app.assist.AssistStructure.WindowNode;
 import android.app.slice.Slice;
 import android.app.slice.SliceItem;
 import android.content.ComponentName;
+import android.content.ContentProvider;
+import android.content.ContentResolver;
 import android.content.Context;
 import android.graphics.drawable.Icon;
 import android.hardware.display.DisplayManager;
 import android.metrics.LogMaker;
+import android.net.Uri;
+import android.os.UserHandle;
 import android.os.UserManager;
 import android.service.autofill.Dataset;
 import android.service.autofill.InternalSanitizer;
@@ -47,6 +54,7 @@ import android.view.autofill.AutofillId;
 import android.view.autofill.AutofillValue;
 import android.widget.RemoteViews;
 
+import com.android.internal.annotations.VisibleForTesting;
 import com.android.internal.logging.nano.MetricsProto.MetricsEvent;
 import com.android.internal.util.ArrayUtils;
 import com.android.server.utils.Slogf;
@@ -90,17 +98,63 @@ public final class Helper {
         throw new UnsupportedOperationException("contains static members only");
     }
 
+    @VisibleForTesting(visibility = VisibleForTesting.Visibility.PRIVATE)
+    static boolean checkUriPermissions(@UserIdInt int userId, @Nullable Uri uri) {
+        if (uri == null) {
+            return true;
+        }
+
+        String scheme = uri.getScheme();
+        if (scheme == null) {
+            // Raw file paths and schemeless URIs are disallowed
+            return false;
+        }
+
+        if (ContentResolver.SCHEME_ANDROID_RESOURCE.equalsIgnoreCase(scheme)) {
+            // android.resource:// URIs are safe and allowed
+            return true;
+        }
+
+        if (ContentResolver.SCHEME_CONTENT.equalsIgnoreCase(scheme)) {
+            // content:// URIs must belong to the current user
+            return ContentProvider.getUserIdFromUri(uri, userId) == userId;
+        }
+
+        // file:// and any other schemes are disallowed
+        return false;
+    }
+
     private static boolean checkRemoteViewUriPermissions(
             @UserIdInt int userId, @NonNull RemoteViews rView) {
         final AtomicBoolean permissionsOk = new AtomicBoolean(true);
 
         rView.visitUris(uri -> {
-            int uriOwnerId = android.content.ContentProvider.getUserIdFromUri(uri, userId);
-            boolean allowed = uriOwnerId == userId;
-            permissionsOk.set(allowed & permissionsOk.get());
+            if (!checkUriPermissions(userId, uri)) {
+                permissionsOk.set(false);
+            }
         });
 
         return permissionsOk.get();
+    }
+
+    /**
+     * Creates the context as the foreground user
+     *
+     * <p>Returns the current context as the current foreground user
+     */
+    @RequiresPermission(INTERACT_ACROSS_USERS)
+    public static Context getUserContext(Context context) {
+        int userId = ActivityManager.getCurrentUser();
+        Context c = context.createContextAsUser(UserHandle.of(userId), /* flags= */ 0);
+        if (sDebug) {
+            Slog.d(
+                    TAG,
+                    "Current User: "
+                            + userId
+                            + ", context created as: "
+                            + c.getContentResolver().getUserId());
+        }
+        return c;
     }
 
     /**
@@ -158,9 +212,7 @@ public final class Helper {
                 continue;
             }
 
-            int iconUriId = android.content.ContentProvider.getUserIdFromUri(icon.getUri(), userId);
-
-            if (iconUriId != userId) {
+            if (!checkUriPermissions(userId, icon.getUri())) {
                 Slog.w(TAG, "sanitizeSlice() user: " + userId + " cannot access icons in Slice");
                 return null;
             }

@@ -3505,7 +3505,7 @@ public class PackageManagerService implements PackageSender, TestUtilityService 
     }
 
     private boolean clearApplicationUserDataLIF(@NonNull Computer snapshot, String packageName,
-            int userId) {
+            int userId, boolean restorePregrantedPermissions) {
         if (packageName == null) {
             Slog.w(TAG, "Attempt to delete null packageName.");
             return false;
@@ -3517,7 +3517,7 @@ public class PackageManagerService implements PackageSender, TestUtilityService 
             Slog.w(TAG, "Package named '" + packageName + "' doesn't exist.");
             return false;
         }
-        mPermissionManager.resetRuntimePermissions(pkg, userId);
+        mPermissionManager.resetRuntimePermissions(pkg, userId, restorePregrantedPermissions);
 
         mAppDataHelper.clearAppDataLIF(pkg, userId,
                 FLAG_STORAGE_DE | FLAG_STORAGE_CE | FLAG_STORAGE_EXTERNAL);
@@ -3946,7 +3946,23 @@ public class PackageManagerService implements PackageSender, TestUtilityService 
 
         final Map<String, PackageSetting> pkgSettings = new ArrayMap<>(targetSize);
         // reader
+        // Evaluate device admin status outside the lock to prevent lock inversion.
+        final String[] callerPackages = preLockSnapshot.getPackagesForUid(callingUid);
+        final ArraySet<String> checkedPackages = new ArraySet<>(targetSize);
+        final ArraySet<String> deviceAdminPackages = new ArraySet<>();
+        for (int i = 0; i < targetSize; i++) {
+            final String packageName = settings.get(i).getPackageName();
+            if (allowedByPermission
+                    && checkedPackages.add(packageName)
+                    && !ArrayUtils.contains(callerPackages, packageName)
+                    && Binder.withCleanCallingIdentity(
+                            () -> isPackageDeviceAdmin(packageName, userId))) {
+                deviceAdminPackages.add(packageName);
+            }
+        }
+
         synchronized (mLock) {
+
             final Computer snapshot = snapshotComputer();
             // Checks for target packages
             for (int i = 0; i < targetSize; i++) {
@@ -3976,7 +3992,8 @@ public class PackageManagerService implements PackageSender, TestUtilityService 
                 }
                 // Don't allow changing protected packages.
                 if (!isCallerTargetApp
-                        && mProtectedPackages.isPackageStateProtected(userId, packageName)) {
+                        && (mProtectedPackages.isPackageStateProtected(userId, packageName)
+                                || deviceAdminPackages.contains(packageName))) {
                     throw new SecurityException(
                             "Cannot disable a protected package: " + packageName);
                 }
@@ -4835,7 +4852,8 @@ public class PackageManagerService implements PackageSender, TestUtilityService 
         @android.annotation.EnforcePermission(android.Manifest.permission.CLEAR_APP_USER_DATA)
         @Override
         public void clearApplicationUserData(final String packageName,
-                final IPackageDataObserver observer, final int userId) {
+                final IPackageDataObserver observer, final int userId,
+                boolean restorePregrantedPermissions) {
             clearApplicationUserData_enforcePermission();
 
             final int callingUid = Binder.getCallingUid();
@@ -4875,7 +4893,7 @@ public class PackageManagerService implements PackageSender, TestUtilityService 
                             /* waitAppKilled= */ true)) {
                         try (PackageManagerTracedLock installLock = mInstallLock.acquireLock()) {
                             succeeded = clearApplicationUserDataLIF(snapshotComputer(), packageName,
-                                    userId);
+                                    userId, restorePregrantedPermissions);
                         }
                         mInstantAppRegistry.deleteInstantApplicationMetadata(packageName, userId);
                         synchronized (mLock) {
@@ -5583,25 +5601,6 @@ public class PackageManagerService implements PackageSender, TestUtilityService 
             }
         }
 
-        /**
-         * Logs process start information (including base APK hash) to the security log.
-         * @hide
-         */
-        @Override
-        public void logAppProcessStartIfNeeded(String packageName, String processName, int uid,
-                String seinfo, String apkFile, int pid) {
-            final Computer snapshot = snapshotComputer();
-            if (snapshot.getInstantAppPackageName(Binder.getCallingUid()) != null) {
-                return;
-            }
-            if (!SecurityLog.isLoggingEnabled()) {
-                return;
-            }
-            mProcessLoggingHandler.logAppProcessStart(mContext,
-                    LocalServices.getService(PackageManagerInternal.class), apkFile, packageName,
-                    processName, uid, seinfo, pid);
-        }
-
         @android.annotation.EnforcePermission(android.Manifest.permission.MOVE_PACKAGE)
         @Override
         public int movePackage(final String packageName, final String volumeUuid) {
@@ -5940,9 +5939,11 @@ public class PackageManagerService implements PackageSender, TestUtilityService 
                 return false;
             }
 
-            // Do not allow "android" is being disabled
-            if ("android".equals(packageName)) {
-                Slog.w(TAG, "Cannot hide package: android");
+            // Don't allow hiding "android" or SysUI as it makes device unusable.
+            if ("android".equals(packageName)
+                    || LocalServices.getService(PackageManagerInternal.class)
+                            .getSystemUiServiceComponent().getPackageName().equals(packageName)) {
+                Slog.w(TAG, "Cannot hide package: " + packageName);
                 return false;
             }
 
@@ -6692,6 +6693,19 @@ public class PackageManagerService implements PackageSender, TestUtilityService 
                     getPerUidReadTimeouts(snapshot), mSnapshotStatistics
             ).doDump(snapshot, fd, pw, args);
         }
+    }
+
+    /**
+     * Logs process start information (including base APK hash) to the security log.
+     */
+    void logAppProcessStartIfNeeded(@NonNull String packageName, @NonNull String processName,
+            int uid, @Nullable String seinfo, @Nullable String apkFile, int pid) {
+        if (!SecurityLog.isLoggingEnabled()) {
+            return;
+        }
+        mProcessLoggingHandler.logAppProcessStart(mContext,
+                LocalServices.getService(PackageManagerInternal.class), apkFile, packageName,
+                processName, uid, seinfo, pid);
     }
 
     private class PackageManagerInternalImpl extends PackageManagerInternalBase {

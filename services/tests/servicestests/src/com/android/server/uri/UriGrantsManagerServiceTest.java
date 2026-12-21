@@ -48,21 +48,28 @@ import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import android.content.ClipData;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.ProviderInfo;
 import android.net.Uri;
 import android.os.Process;
 import android.os.UserHandle;
+import android.platform.test.annotations.AsbSecurityTest;
 import android.platform.test.flag.junit.FlagsParameterization;
 import android.platform.test.flag.junit.SetFlagsRule;
 import android.platform.test.ravenwood.RavenwoodRule;
 import android.util.ArraySet;
+import android.util.Xml;
+
+import com.android.modules.utils.TypedXmlPullParser;
 
 import org.junit.Before;
 import org.junit.Rule;
@@ -70,7 +77,12 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 import org.junit.runners.Parameterized.Parameters;
+import org.xmlpull.v1.XmlPullParserException;
 
+import java.io.File;
+import java.io.FileInputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
@@ -104,6 +116,7 @@ public class UriGrantsManagerServiceTest {
 
     private UriGrantsMockContext mContext;
     private UriGrantsManagerInternal mService;
+    private UriGrantsManagerService mServiceImplementation;
 
     // we expect the following only during grant if a grant is expected
     private void verifyNoVisibilityGrant() {
@@ -114,7 +127,8 @@ public class UriGrantsManagerServiceTest {
     @Before
     public void setUp() throws Exception {
         mContext = new UriGrantsMockContext();
-        mService = UriGrantsManagerService.createForTest(mContext.getFilesDir()).getLocalService();
+        mServiceImplementation = UriGrantsManagerService.createForTest(mContext.getFilesDir());
+        mService = mServiceImplementation.getLocalService();
     }
 
     /**
@@ -436,6 +450,204 @@ public class UriGrantsManagerServiceTest {
                 cameraInfo, USER_PRIMARY, true));
         assertFalse(mService.checkAuthorityGrants(UID_PRIMARY_SOCIAL,
                 cameraInfo, USER_SECONDARY, true));
+    }
+
+    @Test
+    @AsbSecurityTest(cveBugId = 262884935)
+    public void testPersistence_skipsMaliciouslyLongUri() throws Exception {
+        final Uri safeUri = Uri.parse("content://com.example.safe/data");
+        final GrantUri safeGrantUri = new GrantUri(USER_PRIMARY, safeUri, FLAG_READ);
+        final UriPermission safePerm = new UriPermission(PKG_SOCIAL, PKG_CAMERA,
+                UID_PRIMARY_CAMERA, safeGrantUri);
+        // Create a Long URI (> XML serializer max string attr length)
+        final String longString = new String(new char[65_536]).replace('\0', 'x');
+        final Uri longUri = Uri.parse("content://com.example.long/" + longString);
+        final GrantUri longGrantUri = new GrantUri(USER_PRIMARY, longUri, FLAG_READ);
+        final UriPermission longPerm = new UriPermission(PKG_SOCIAL, PKG_CAMERA,
+                UID_PRIMARY_CAMERA, longGrantUri);
+        final UriPermission.Snapshot safeSnapshot = new UriPermission.Snapshot(safePerm);
+        final UriPermission.Snapshot longSnapshot = new UriPermission.Snapshot(longPerm);
+        final ArrayList<UriPermission.Snapshot> persistList = new ArrayList<>();
+        persistList.add(safeSnapshot);
+        persistList.add(longSnapshot);
+
+        mServiceImplementation.writeGrantedUriPermissionWithSnapshot(
+                null, System.currentTimeMillis(), persistList);
+
+        File targetFile = new File(mContext.getFilesDir(), "urigrants.xml");
+        String fileContent = readFileToString(targetFile);
+        assertTrue("Safe URI should be written to disk",
+                fileContent.contains("com.example.safe/data"));
+        assertFalse("Malicious/Long URI should NOT be written to disk",
+                fileContent.contains("com.example.long"));
+        FileInputStream fis = new FileInputStream(targetFile);
+        try {
+            TypedXmlPullParser in = Xml.resolvePullParser(fis);
+            int type;
+            // Traverse the entire document. If it's malformed, this will throw an exception
+            while ((type = in.next()) != TypedXmlPullParser.END_DOCUMENT) {
+                // Just iterating through to validate structure
+            }
+        } catch (XmlPullParserException e) {
+            fail("Generated XML is not well-formed: " + e.getMessage());
+        } finally {
+            fis.close();
+        }
+    }
+
+    private String readFileToString(File file) throws Exception {
+        FileInputStream fis = new FileInputStream(file);
+        byte[] data = new byte[(int) file.length()];
+        fis.read(data);
+        fis.close();
+        return new String(data, StandardCharsets.UTF_8);
+    }
+
+    @Test
+    @AsbSecurityTest(cveBugId = 371192522)
+    public void testCheckUriPermission_danglingGrant() {
+        final int userId = USER_PRIMARY;
+        final String authority = "dangling.authority";
+        final Uri uri = Uri.parse("content://" + authority + "/");
+        final GrantUri grantUri = new GrantUri(userId, uri, FLAG_READ);
+
+        final ProviderInfo cameraProvider =
+                createMockProvider(PKG_CAMERA, authority, UID_PRIMARY_CAMERA, true);
+
+        when(mContext.mPmInternal.resolveContentProvider(
+                eq(authority), anyLong(), eq(userId), anyInt()))
+                .thenReturn(cameraProvider);
+
+        final NeededUriGrants needed = new NeededUriGrants(PKG_CAMERA,
+                UID_PRIMARY_CAMERA, FLAG_READ);
+        needed.uris.addAll(asSet(grantUri));
+        mService.grantUriPermissionUncheckedFromIntent(needed, null);
+
+        assertTrue(mService.checkUriPermission(grantUri, UID_PRIMARY_CAMERA, FLAG_READ,
+                /* isFullAccessForContentUri */ true));
+
+        final ProviderInfo socialProvider =
+                createMockProvider(PKG_SOCIAL, authority, UID_PRIMARY_SOCIAL, false);
+
+        when(mContext.mPmInternal.resolveContentProvider(
+                eq(authority), anyLong(), eq(userId), anyInt()))
+                .thenReturn(socialProvider);
+
+        assertFalse("Grant should be invalid because owner package changed",
+                mService.checkUriPermission(grantUri, UID_PRIMARY_CAMERA, FLAG_READ,
+                        /* isFullAccessForContentUri */ true));
+    }
+
+    /**
+     * Regression test for b/513734504.
+     *
+     * <p>Root must keep its unconditional access even when the authority has no registered
+     * content provider. Resolving the provider eagerly and denying on a null result broke
+     * {@code CtsContentTestCases android.content.cts.ContextTest#testCheckUriPermissions}, which
+     * queries the undeclared {@code ctstest1}/{@code ctstest2} authorities as uid 0.
+     */
+    @Test
+    public void testCheckUriPermission_rootAllowedWhenProviderMissing() {
+        final Uri uri = Uri.parse("content://no.such.authority/");
+        final GrantUri grantUri = new GrantUri(USER_PRIMARY, uri, FLAG_READ);
+
+        assertTrue("Root must retain access when the authority has no provider",
+                mService.checkUriPermission(grantUri, Process.ROOT_UID, FLAG_READ,
+                        /* isFullAccessForContentUri */ false));
+    }
+
+    /**
+     * Regression test for b/513734504.
+     *
+     * <p>A grant whose authority no longer resolves to any provider (e.g. the provider was
+     * removed by an update) must keep resolving the way it did before the package name check was
+     * introduced. There is no provider left to impersonate in that state, so denying the grant
+     * would be a behaviour change without any security benefit.
+     */
+    @Test
+    public void testCheckUriPermission_grantHonouredWhenProviderRemoved() {
+        final String authority = "dangling.authority";
+        final Uri uri = Uri.parse("content://" + authority + "/");
+        final GrantUri grantUri = new GrantUri(USER_PRIMARY, uri, FLAG_READ);
+
+        // The grant is issued while the provider is still installed.
+        when(mContext.mPmInternal.resolveContentProvider(
+                eq(authority), anyLong(), eq(USER_PRIMARY), anyInt()))
+                .thenReturn(createMockProvider(PKG_CAMERA, authority, UID_PRIMARY_CAMERA, true));
+
+        final NeededUriGrants needed =
+                new NeededUriGrants(PKG_SOCIAL, UID_PRIMARY_SOCIAL, FLAG_READ);
+        needed.uris.addAll(asSet(grantUri));
+        mService.grantUriPermissionUncheckedFromIntent(needed, null);
+
+        assertTrue(mService.checkUriPermission(grantUri, UID_PRIMARY_SOCIAL, FLAG_READ,
+                /* isFullAccessForContentUri */ false));
+
+        // The provider is then removed, leaving the grant dangling with nothing to compare
+        // against. The grant must still be honoured.
+        when(mContext.mPmInternal.resolveContentProvider(
+                eq(authority), anyLong(), eq(USER_PRIMARY), anyInt()))
+                .thenReturn(null);
+
+        assertTrue("Grant must survive when the authority no longer has a provider",
+                mService.checkUriPermission(grantUri, UID_PRIMARY_SOCIAL, FLAG_READ,
+                        /* isFullAccessForContentUri */ false));
+    }
+
+    /**
+     * Regression test for b/509793763.
+     *
+     * <p>Callers are allowed to pass a null {@link Uri}; resolving the authority must not
+     * dereference it.
+     *
+     * <p>The calling uid deliberately holds an unrelated grant here, so that its entry in
+     * {@code mGrantedUriPermissions} is non-empty and the lookup actually reaches
+     * {@link GrantUri#hashCode()}. Without a grant the check exits early and the null Uri is
+     * never dereferenced, which makes the test pass for the wrong reason.
+     */
+    @Test
+    public void testCheckUriPermission_nullUriDoesNotThrow() {
+        final String authority = URI_PHOTO_1.getAuthority();
+        when(mContext.mPmInternal.resolveContentProvider(
+                eq(authority), anyLong(), eq(USER_PRIMARY), anyInt()))
+                .thenReturn(createMockProvider(PKG_CAMERA, authority, UID_PRIMARY_CAMERA, true));
+
+        final NeededUriGrants needed =
+                new NeededUriGrants(PKG_SOCIAL, UID_PRIMARY_SOCIAL, FLAG_READ);
+        needed.uris.addAll(asSet(new GrantUri(USER_PRIMARY, URI_PHOTO_1, FLAG_READ)));
+        mService.grantUriPermissionUncheckedFromIntent(needed, null);
+
+        final GrantUri nullGrantUri = new GrantUri(USER_PRIMARY, null, FLAG_READ);
+
+        assertFalse(mService.checkUriPermission(nullGrantUri, UID_PRIMARY_SOCIAL, FLAG_READ,
+                /* isFullAccessForContentUri */ false));
+    }
+
+    /**
+     * Regression test for b/509793763.
+     *
+     * <p>Root must not be able to trip the null Uri path either. Root short-circuits the grant
+     * lookup, so without an explicit guard it falls straight through to the Data Leak Prevention
+     * check, which dereferences the Uri.
+     */
+    @Test
+    public void testCheckUriPermission_nullUriRootDoesNotThrow() {
+        final GrantUri nullGrantUri = new GrantUri(USER_PRIMARY, null, FLAG_READ);
+
+        assertFalse(mService.checkUriPermission(nullGrantUri, Process.ROOT_UID, FLAG_READ,
+                /* isFullAccessForContentUri */ false));
+    }
+
+    private ProviderInfo createMockProvider(
+            String packageName, String authority, int uid, boolean exported) {
+        ProviderInfo provider = new ProviderInfo();
+        provider.packageName = packageName;
+        provider.authority = authority;
+        provider.exported = exported;
+        provider.grantUriPermissions = true;
+        provider.applicationInfo = new ApplicationInfo();
+        provider.applicationInfo.uid = uid;
+        return provider;
     }
 
     private static <T> Set<T> asSet(T... values) {

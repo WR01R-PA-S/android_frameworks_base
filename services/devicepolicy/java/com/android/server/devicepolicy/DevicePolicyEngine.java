@@ -1799,7 +1799,11 @@ final class DevicePolicyEngine {
             if (!policyDefinition.shouldSkipEnforcementIfNotChanged()) {
                 PolicyValue<V> policyValue =
                         (PolicyValue<V>) policyState.getCurrentResolvedPolicy();
-                enforcePolicy(policyDefinition, policyValue, UserHandle.USER_ALL);
+                try {
+                    enforcePolicy(policyDefinition, policyValue, UserHandle.USER_ALL);
+                } catch (Exception e) {
+                    Slogf.wtf(TAG, "Failed to reapply policy " + policy, e);
+                }
             }
         }
         for (int i = 0; i < mLocalPolicies.size(); i++) {
@@ -1812,7 +1816,12 @@ final class DevicePolicyEngine {
                 if (!policyDefinition.shouldSkipEnforcementIfNotChanged()) {
                     PolicyValue<V> policyValue =
                             (PolicyValue<V>) policyState.getCurrentResolvedPolicy();
-                    enforcePolicy(policyDefinition, policyValue, userId);
+                    try {
+                        enforcePolicy(policyDefinition, policyValue, userId);
+                    } catch (Exception e) {
+                        Slogf.wtf(TAG, "Failed to reapply policy " + policy
+                                + " for user " + userId, e);
+                    }
                 }
             }
         }
@@ -2113,7 +2122,11 @@ final class DevicePolicyEngine {
                         policyKey = PolicyDefinition.readPolicyKeyFromXml(parser);
                         break;
                     case TAG_POLICY_STATE_ENTRY:
-                        policyState = PolicyState.readFromXml(parser);
+                        try {
+                            policyState = PolicyState.readFromXml(parser);
+                        } catch (IllegalArgumentException e) {
+                            Slogf.wtf(TAG, "Error parsing policy state", e);
+                        }
                         break;
                     default:
                         Slogf.wtf(TAG, "Unknown tag for local policy entry" + tag);
@@ -2144,7 +2157,11 @@ final class DevicePolicyEngine {
                         policyKey = PolicyDefinition.readPolicyKeyFromXml(parser);
                         break;
                     case TAG_POLICY_STATE_ENTRY:
-                        policyState = PolicyState.readFromXml(parser);
+                        try {
+                            policyState = PolicyState.readFromXml(parser);
+                        } catch (IllegalArgumentException e) {
+                            Slogf.wtf(TAG, "Error parsing policy state", e);
+                        }
                         break;
                     default:
                         Slogf.wtf(TAG, "Unknown tag for local policy entry" + tag);
