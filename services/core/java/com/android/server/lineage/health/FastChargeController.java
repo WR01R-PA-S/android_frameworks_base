@@ -26,6 +26,7 @@ import java.util.stream.Stream;
 
 public class FastChargeController extends LineageHealthFeature {
     private final int[] mChargingSpeedValues;
+    private final int mDefaultFastChargeMode;
     private final ContentResolver mContentResolver;
     private final IFastCharge mFastCharge;
 
@@ -45,6 +46,7 @@ public class FastChargeController extends LineageHealthFeature {
         mChargingSpeedValues = Stream.of(res.getStringArray(R.array.charging_speed_values))
                 .mapToInt(Integer::parseInt)
                 .toArray();
+        mDefaultFastChargeMode = res.getInteger(R.integer.config_defaultFastChargeMode);
 
         if (mFastCharge == null) {
             Log.i(TAG, "Lineage Health HAL not found");
@@ -83,6 +85,10 @@ public class FastChargeController extends LineageHealthFeature {
             return 0;
         }
         int defaultMode = supportedFastChargeModes[supportedFastChargeModes.length - 1];
+        if (mDefaultFastChargeMode > 0
+                && ArrayUtils.contains(supportedFastChargeModes, mDefaultFastChargeMode)) {
+            defaultMode = mDefaultFastChargeMode;
+        }
 
         int mode = Settings.System.getInt(mContentResolver,
                 Settings.System.FAST_CHARGE_MODE,

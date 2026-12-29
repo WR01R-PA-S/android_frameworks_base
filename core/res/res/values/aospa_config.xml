@@ -143,6 +143,9 @@
         <item>4</item> <!-- FastChargeMode.SUPER_FAST_CHARGE -->
     </string-array>
 
+    <!-- Default charging speed mode when unset (0 = highest supported mode). -->
+    <integer name="config_defaultFastChargeMode">0</integer>
+
     <!-- Pocket Lock -->
     <bool name="config_pocketModeSupported">true</bool>
     <bool name="config_pocketModeLightSensorSupported">true</bool>
