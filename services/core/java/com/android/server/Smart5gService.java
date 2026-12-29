@@ -18,7 +18,6 @@
 package com.android.server;
 
 import static android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED;
-import static android.provider.Settings.Global.MOBILE_DATA;
 import static android.provider.Settings.System.SMART_5G;
 import static android.telephony.SubscriptionManager.INVALID_SUBSCRIPTION_ID;
 import static android.telephony.TelephonyManager.ACTION_DEFAULT_DATA_SUBSCRIPTION_CHANGED;
@@ -56,9 +55,10 @@ import java.util.concurrent.Executor;
 public class Smart5gService extends SystemService {
 
     private static final String TAG = "Smart5gService";
-    private static final boolean DEBUG = true;
+    private static final boolean DEBUG = false;
 
     private static final long POST_CALL_GUARD_MS = 4_000;
+    private static final long NETWORK_LOSS_DEBOUNCE_MS = 10_000;
 
     private static final NetworkRequest INTERNET_NETWORK_REQUEST =
             new NetworkRequest.Builder()
@@ -91,6 +91,14 @@ public class Smart5gService extends SystemService {
         mIsPostCallGuardActive = false;
         dlog("Post-call guard ended");
         update();
+    };
+
+    private final Runnable mNetworkLossDebounceRunnable = () -> {
+        if (mIsOnMobileData) {
+            mIsOnMobileData = false;
+            dlog("Network loss debounce expired");
+            update();
+        }
     };
 
     private final ContentObserver mSettingObserver;
@@ -145,12 +153,26 @@ public class Smart5gService extends SystemService {
             final boolean isInternetConnected = !mNetworkCaps.isEmpty();
             final boolean isMobileDataActive = mNetworkCaps.values().stream()
                     .anyMatch(nc -> nc.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR));
+            final boolean isWifiConnected = mNetworkCaps.values().stream()
+                    .anyMatch(nc -> nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI));
             dlog("NetworkCallback: isInternetConnected:" + isInternetConnected
-                    + " isMobileDataActive:" + isMobileDataActive);
-            final boolean isOnMobileData = isMobileDataActive || !isInternetConnected;
-            if (isOnMobileData != mIsOnMobileData) {
-                mIsOnMobileData = isOnMobileData;
-                update();
+                    + " isMobileDataActive:" + isMobileDataActive
+                    + " isWifiConnected:" + isWifiConnected);
+            if (isMobileDataActive) {
+                mHandler.removeCallbacks(mNetworkLossDebounceRunnable);
+                if (!mIsOnMobileData) {
+                    mIsOnMobileData = true;
+                    update();
+                }
+            } else if (isWifiConnected || isInternetConnected) {
+                mHandler.removeCallbacks(mNetworkLossDebounceRunnable);
+                if (mIsOnMobileData) {
+                    mIsOnMobileData = false;
+                    update();
+                }
+            } else if (mIsOnMobileData) {
+                mHandler.removeCallbacks(mNetworkLossDebounceRunnable);
+                mHandler.postDelayed(mNetworkLossDebounceRunnable, NETWORK_LOSS_DEBOUNCE_MS);
             }
         }
     };
@@ -184,8 +206,6 @@ public class Smart5gService extends SystemService {
                     dlog("registering content observer for subId " + subId);
                     mContext.getContentResolver().registerContentObserver(
                             Settings.System.getUriFor(SMART_5G + subId), false, mSettingObserver);
-                    mContext.getContentResolver().registerContentObserver(
-                            Settings.Global.getUriFor(MOBILE_DATA + subId), false, mSettingObserver);
                     registerCallStateCallback(subId);
                 }
                 mActiveSubIds = subs;
@@ -273,10 +293,6 @@ public class Smart5gService extends SystemService {
                 UserHandle.USER_CURRENT) == 1;
     }
 
-    private boolean isMobileDataEnabled(int subId) {
-        return Settings.Global.getInt(mContext.getContentResolver(), MOBILE_DATA + subId, 1) == 1;
-    }
-
     private void update() {
         if (mActiveSubIds == null || mActiveSubIds.length == 0) {
             dlog("update: return, no active subs!");
@@ -297,7 +313,7 @@ public class Smart5gService extends SystemService {
                         ALLOWED_NETWORK_TYPES_REASON_POWER);
                 final boolean is5gAllowed = (allowedNetworkTypes
                         & TelephonyManager.NETWORK_TYPE_BITMASK_NR) != 0;
-                final boolean shouldDisable = shouldDisable5g(subId);
+                final boolean shouldDisable = shouldDisable5g(subId, tm);
                 dlog("update: subId=" + subId + " is5gAllowed=" + is5gAllowed
                         + " shouldDisable=" + shouldDisable);
                 if (shouldDisable && is5gAllowed) {
@@ -315,11 +331,11 @@ public class Smart5gService extends SystemService {
         }
     }
 
-    private boolean shouldDisable5g(int subId) {
+    private boolean shouldDisable5g(int subId, TelephonyManager tm) {
         if (!isEnabled(subId)) {
             dlog("shouldDisable5g: smart 5g is disabled for subId " + subId);
             return false;
-        } else if (!isMobileDataEnabled(subId)) {
+        } else if (!tm.isDataEnabled()) {
             dlog("shouldDisable5g: mobile data is disabled for subId " + subId);
             return true;
         }
