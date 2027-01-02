@@ -19,15 +19,19 @@ package com.android.systemui.volume.panel.domain.interactor
 import com.android.systemui.dagger.SysUISingleton
 import com.android.systemui.dagger.qualifiers.Application
 import com.android.systemui.deviceentry.domain.interactor.DeviceEntryInteractor
+import com.android.systemui.keyguard.domain.interactor.KeyguardInteractor
 import com.android.systemui.plugins.ActivityStarter
+import com.android.systemui.scene.shared.flag.SceneContainerFlag
 import com.android.systemui.volume.panel.data.repository.VolumePanelGlobalStateRepository
 import com.android.systemui.volume.panel.shared.model.VolumePanelGlobalState
 import javax.inject.Inject
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
@@ -39,6 +43,7 @@ class VolumePanelGlobalStateInteractor
 constructor(
     @param:Application private val coroutineScope: CoroutineScope,
     private val deviceEntryInteractor: DeviceEntryInteractor,
+    private val keyguardInteractor: KeyguardInteractor,
     private val repository: VolumePanelGlobalStateRepository,
     private val activityStarter: ActivityStarter,
 ) {
@@ -53,10 +58,25 @@ constructor(
             }
             .stateIn(coroutineScope, SharingStarted.Eagerly, VolumePanelGlobalState(false))
 
+    private val isDeviceEntered: Flow<Boolean>
+        get() =
+            if (SceneContainerFlag.isEnabled) {
+                deviceEntryInteractor.isDeviceEntered
+            } else {
+                @Suppress("DEPRECATION") keyguardInteractor.isKeyguardShowing.map { !it }
+            }
+
+    private fun isDeviceEnteredNow(): Boolean =
+        if (SceneContainerFlag.isEnabled) {
+            deviceEntryInteractor.isDeviceEntered.value
+        } else {
+            !keyguardInteractor.isKeyguardShowing()
+        }
+
     init {
-        deviceEntryInteractor.isDeviceEntered
-            .onEach { isDeviceEntered ->
-                if (!isDeviceEntered) {
+        isDeviceEntered
+            .onEach { entered ->
+                if (!entered) {
                     setVisible(false)
                 }
             }
@@ -64,7 +84,7 @@ constructor(
     }
 
     fun setVisible(isVisible: Boolean) {
-        if (isVisible && !deviceEntryInteractor.isDeviceEntered.value) {
+        if (isVisible && !isDeviceEnteredNow()) {
             return
         }
         repository.updateVolumePanelState { it.copy(isVisible = isVisible) }

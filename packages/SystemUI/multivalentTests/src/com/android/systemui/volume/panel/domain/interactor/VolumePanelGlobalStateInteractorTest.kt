@@ -88,6 +88,7 @@ class VolumePanelGlobalStateInteractorTest : SysuiTestCase() {
         }
 
     private fun Kosmos.setDeviceEntered(isEntered: Boolean) {
+        fakeKeyguardRepository.setKeyguardShowing(!isEntered)
         if (isEntered) {
             fakeAuthenticationRepository.setAuthenticationMethod(AuthenticationMethodModel.None)
             fakeKeyguardRepository.setKeyguardEnabled(true)
